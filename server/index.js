@@ -45,7 +45,8 @@ app.use('/api/users', require('./routes/users')); // Import the users route
 app.use('/api/exams', require('./routes/exams')); // Import the exams route
 app.use('/api/submissions', require('./routes/submissions')); // Import the submissions route
 app.use('/api/students', require('./routes/students')); // Import the students route
-// ---  
+app.use('/api/questions', require('./routes/questions')); // Import the questions route
+app.use('/api/enrollments', require('./routes/enrollments')); // Import the enrollments route
 
 // Start the server only after ensuring the DB connection is valid
 testDbConnection().then(() => {

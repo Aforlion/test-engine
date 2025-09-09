@@ -3,7 +3,15 @@
 const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth'); // Our authentication middleware
+const roleAuth = require('../middleware/roleAuth.js'); // Our role authorization middleware
 const supabase = require('../config/db'); // Our Supabase client
+
+const multer = require('multer'); // For handling file uploads  
+const csv = require('csv-parser');  // For parsing CSV files  
+const { Readable } = require('stream'); // To convert buffer to stream
+
+// Set up multer for in-memory file storage
+const upload = multer({ storage: multer.memoryStorage() }); 
 
 // @route   GET /api/exams
 // @desc    Get all exams
@@ -195,5 +203,216 @@ router.get('/:examId/questions', auth, async (req, res) => {
     res.status(500).send('Server Error');
   }
 });
+
+// @route   POST /api/exams/:examId/questions/bulk-import
+// @desc    Bulk import questions for an exam from a CSV file
+// @access  Private (Admin/Examiner only)
+router.post(
+  '/:examId/questions/bulk-import',
+  [auth, roleAuth(['admin', 'examiner']), upload.single('questionsFile')],
+  (req, res) => {
+    const { examId } = req.params;
+    const creatorId = req.user.id;
+
+    if (!req.file) {
+      return res.status(400).json({ message: 'No file uploaded.' });
+    }
+
+    const questionsData = [];
+    const readableStream = Readable.from(req.file.buffer.toString('utf-8'));
+
+    readableStream
+      .pipe(csv({ headers: false })) // We are parsing custom headers
+      .on('data', (row) => {
+        // This logic parses each row of the CSV into our desired JSON structure
+        const question_text = row['0'];
+        const options = [];
+        // Loop through the rest of the columns in pairs (option, is_correct)
+        for (let i = 1; row[`${i}`]; i += 2) {
+          options.push({
+            option_text: row[`${i}`],
+            is_correct: row[`${i + 1}`].toLowerCase() === 'true',
+          });
+        }
+        questionsData.push({ question_text, options });
+      })
+      .on('end', async () => {
+        try {
+          if (questionsData.length === 0) {
+            return res.status(400).json({ message: 'CSV file is empty or invalid.' });
+          }
+
+          // This is where we call our PostgreSQL function!
+          const { data, error } = await supabase.rpc('bulk_insert_questions', {
+            target_exam_id: examId,
+            creator_id: creatorId,
+            questions_data: questionsData,
+          });
+
+          if (error) throw error;
+
+          res.status(201).json({ message: `Successfully imported ${questionsData.length} questions.` });
+
+        } catch (err) {
+          console.error(err.message);
+          res.status(500).send('Server Error: Could not process the file.');
+        }
+      });
+  }
+);
+
+// @route   DELETE /api/exams/:examId
+// @desc    Delete an exam
+// @access  Private (Admin/Examiner only)
+router.delete(
+  '/:examId',
+  [auth, roleAuth(['admin', 'examiner'])],
+  async (req, res) => {
+    try {
+      const { examId } = req.params;
+
+      // Our database is set up with "ON DELETE CASCADE".
+      // This means when we delete this exam, PostgreSQL will automatically
+      // delete all the questions and options associated with it. It's very powerful.
+      const { error } = await supabase
+        .from('exams')
+        .delete()
+        .eq('exam_id', examId);
+
+      if (error) throw error;
+
+      res.json({ message: 'Exam and all associated questions have been deleted.' });
+
+    } catch (err) {
+      console.error(err.message);
+      res.status(500).send('Server Error');
+    }
+  }
+);
+
+// @route   POST /api/exams/:examId/enroll
+// @desc    Enroll a student in a specific exam
+// @access  Private (Admin/Examiner only)
+router.post(
+  '/:examId/enroll',
+  [auth, roleAuth(['admin', 'examiner'])],
+  async (req, res) => {
+    try {
+      const { examId } = req.params;
+      const { studentId } = req.body; // We'll send the student's ID in the request body
+
+      if (!studentId) {
+        return res.status(400).json({ message: 'Student ID is required.' });
+      }
+
+      // Insert a new row into our linking table
+      const { data, error } = await supabase
+        .from('exam_enrollments')
+        .insert({
+          exam_id: examId,
+          user_id: studentId,
+        })
+        .select()
+        .single();
+
+      if (error) {
+        // Handle the case where the student is already enrolled (due to our UNIQUE constraint)
+        if (error.code === '23505') {
+          return res.status(409).json({ message: 'Student is already enrolled in this exam.' });
+        }
+        throw error;
+      }
+
+      res.status(201).json({ message: 'Student successfully enrolled.', enrollment: data });
+
+    } catch (err) {
+      console.error(err.message);
+      res.status(500).send('Server Error');
+    }
+  }
+);
+
+// @route   GET /api/exams/:examId/enrollments
+// @desc    Get all students enrolled in a specific exam
+// @access  Private (Admin/Examiner only)
+router.get(
+  '/:examId/enrollments',
+  [auth, roleAuth(['admin', 'examiner'])],
+  async (req, res) => {
+    try {
+      const { examId } = req.params;
+
+      // This query tells Supabase:
+      // 1. Start at the 'exam_enrollments' table.
+      // 2. Filter it to find rows matching our 'examId'.
+      // 3. Instead of returning the user_id, use the relationship to fetch
+      //    the full details from the 'users' table.
+      const { data, error } = await supabase
+        .from('exam_enrollments')
+        .select(`
+          enrollment_id,
+          users ( user_id, username )
+        `)
+        .eq('exam_id', examId);
+
+      if (error) throw error;
+
+      // The data is nested, let's simplify it for the frontend
+      const enrolledStudents = data.map(enrollment => ({
+        enrollment_id: enrollment.enrollment_id,
+        ...enrollment.users
+      }));
+
+      res.json(enrolledStudents);
+
+    } catch (err) {
+      console.error(err.message);
+      res.status(500).send('Server Error');
+    }
+  }
+);
+
+// @route   PUT /api/exams/:examId
+// @desc    Update an exam's details
+// @access  Private (Admin/Examiner only)
+router.put(
+  '/:examId',
+  [auth, roleAuth(['admin', 'examiner'])],
+  async (req, res) => {
+    const { examId } = req.params;
+    const { title, description, time_limit_minutes } = req.body;
+
+    const updateFields = {};
+    if (title) updateFields.title = title;
+    if (description) updateFields.description = description;
+    if (time_limit_minutes) updateFields.time_limit_minutes = time_limit_minutes;
+
+    // Check if there's anything to update
+    if (Object.keys(updateFields).length === 0) {
+      return res.status(400).json({ message: 'No update fields provided.' });
+    }
+
+    try {
+      const { data: updatedExam, error } = await supabase
+        .from('exams')
+        .update(updateFields)
+        .eq('exam_id', examId)
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      if (!updatedExam) {
+        return res.status(404).json({ message: 'Exam not found.' });
+      }
+
+      res.json(updatedExam);
+
+    } catch (err) {
+      console.error(err.message);
+      res.status(500).send('Server Error');
+    }
+  }
+);
 
 module.exports = router;

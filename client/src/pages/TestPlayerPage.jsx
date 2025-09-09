@@ -74,7 +74,7 @@ const TestPlayerPage = () => {
 
   }, [timeRemaining, exam]); // This effect depends on 'timeRemaining'
 
-
+  
    // --- The Final submitExam Function ---
   const submitExam = async () => {
     // Prevent multiple submissions
@@ -92,7 +92,8 @@ const TestPlayerPage = () => {
       const res = await api.post('/submissions', body, config);
       
       // Redirect to the results page, passing the submission data
-      navigate('/results', { state: { submission: res.data } });
+      // navigate('/results', { state: { submission: res.data } });
+      navigate(`/submission/${res.data.submission_id}/results`);
 
     } catch (err) {
       console.error("Failed to submit exam:", err);

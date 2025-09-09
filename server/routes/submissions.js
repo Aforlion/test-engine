@@ -84,4 +84,74 @@ router.post('/', auth, async (req, res) => {
   }
 });
 
+// @route   GET /api/submissions/:submissionId
+// @desc    Get detailed results for a single submission
+// @access  Private (Student must own the submission)
+router.get(
+  '/:submissionId',
+  auth, // We only need to check if they are logged in first
+  async (req, res) => {
+    try {
+      const { submissionId } = req.params;
+      const userId = req.user.id; // Get the logged-in user's ID
+
+      // 1. Fetch the submission and perform a security check in one go.
+      // This query also joins through multiple tables to get all related data.
+      const { data: submission, error } = await supabase
+        .from('submissions')
+        .select(`
+          submission_id,
+          score,
+          submitted_at,
+          user_id,
+          exam:exams (
+            title,
+            questions (
+              question_id,
+              question_text,
+              options ( option_id, option_text, is_correct )
+            )
+          ),
+          submission_answers ( question_id, selected_option_id )
+        `)
+        .eq('submission_id', submissionId)
+        .eq('user_id', userId) // SECURITY: Ensures the user owns this submission
+        .single();
+
+      if (error) throw error;
+
+      if (!submission) {
+        // This happens if the submission doesn't exist OR the user doesn't own it.
+        return res.status(404).json({ message: 'Submission not found or access denied.' });
+      }
+
+      // 2. Process the data to make it easier for the frontend to use.
+      // We will combine the questions with the student's answers.
+      const processedQuestions = submission.exam.questions.map(question => {
+        const userAnswer = submission.submission_answers.find(
+          ans => ans.question_id === question.question_id
+        );
+        return {
+          ...question,
+          user_selected_option_id: userAnswer ? userAnswer.selected_option_id : null,
+        };
+      });
+
+      const result = {
+        submission_id: submission.submission_id,
+        score: submission.score,
+        submitted_at: submission.submitted_at,
+        exam_title: submission.exam.title,
+        questions: processedQuestions,
+      };
+
+      res.json(result);
+
+    } catch (err) {
+      console.error(err.message);
+      res.status(500).send('Server Error');
+    }
+  }
+);
+
 module.exports = router;
